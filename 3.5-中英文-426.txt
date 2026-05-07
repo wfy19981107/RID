@@ -1,0 +1,1284 @@
+/**
+ * 无人机遥测数据解析显示（带触摸选择功能）- 增强版（带蜂鸣器 + 中英文切换）
+ * 接收 JSON 格式数据，提取指定字段并在屏幕固定区域显示
+ * 使用 RX=22, TX=21
+ * 触摸控制：点击底部 Prev / Next / Scan-Stop 区域执行对应操作，按下时文字变黄
+ * 蜂鸣器：GPIO32 接正极，负极 GND，收到新数据或翻页时鸣响 0.5 秒
+ * 
+ * 改进点：
+ *   - 触摸按下检测增加消抖和二次确认，防止误触发
+ *   - 增加串口调试输出，便于定位触摸坐标
+ *   - 确保按钮区域计算准确
+ *   - 底部 Prev/Next/Scan-Stop 字体放大为2倍
+ *   - 触摸按下时对应按钮文字变为黄色（按下反馈），松开后执行切换并恢复原色
+ *   - 蜂鸣器非阻塞控制，每次触发鸣响 500ms
+ *   - 新增"扫描/停止"按钮：初始为"扫描"（绿色），点击后变为"停止"（红色）并停止接收数据；再次点击恢复"扫描"并继续接收
+ *   - 删除所有白色线条（列表边框和按钮分隔线）
+ * 
+ * 修改记录：
+ *   - 2025-03-02: 底部按钮字体放大为2倍
+ *   - 2025-03-02: 增加触摸按下黄色反馈
+ *   - 2025-03-02: 扩展机型库，覆盖主流无人机型号
+ *   - 2025-03-03: 增加有源蜂鸣器，收到新数据或翻页时鸣响0.5秒
+ *   - 2025-03-19: 增加"扫描/停止"按钮，控制数据接收开关
+ *   - 2026-03-26: 集成中文显示功能
+ *   - 2026-03-26: 统一所有文字绘制基线，实现每行底部对齐
+ *   - 2026-03-31: 增加开机初始画面中英文版本切换功能，超时3秒默认中文
+ *   - 2026-03-31: 更新"选、择、语、言、中、文"点阵为用户提供的新数据
+ *   - 2026-03-31: 语言选择界面去掉按钮背景边框，仅显示文字
+ *   - 2025-04-25: 增加机型库    gfx->invertDisplay(false);  // 关闭颜色反转
+ */
+
+#include <Arduino_GFX_Library.h>
+#include <SPI.h>
+#include <ArduinoJson.h>
+
+// ========== 汉字点阵数据（16x16）==========
+// 原有汉字点阵
+//  显示汉字 "型"
+const uint8_t glyph_xing[32] = {
+  0x00, 0x7F, 0x12, 0x12, 0x12, 0xFF, 0x12, 0x22,
+  0x22, 0x41, 0x81, 0x3F, 0x01, 0x01, 0xFF, 0x00,
+  0x04, 0x84, 0x24, 0x24, 0x24, 0xA4, 0x24, 0x04,
+  0x14, 0x08, 0x00, 0xF8, 0x00, 0x00, 0xFE, 0x00
+};
+
+//  显示汉字 "号"
+const uint8_t glyph_hao[32] = {
+  0x00, 0x1F, 0x10, 0x10, 0x10, 0x1F, 0x00, 0xFF,
+  0x08, 0x10, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0xF0, 0x10, 0x10, 0x10, 0xF0, 0x00, 0xFE,
+  0x00, 0x00, 0xF0, 0x10, 0x10, 0x10, 0xA0, 0x40
+};
+
+//  显示汉字 "水"
+const uint8_t glyph_shui[32] = {
+  0x01, 0x01, 0x01, 0x01, 0x01, 0x7D, 0x05, 0x09,
+  0x09, 0x11, 0x11, 0x21, 0x41, 0x81, 0x05, 0x02,
+  0x00, 0x00, 0x00, 0x08, 0x08, 0x90, 0xA0, 0x40,
+  0x40, 0x20, 0x10, 0x08, 0x06, 0x00, 0x00, 0x00
+};
+
+//  显示汉字 "平"
+const uint8_t glyph_ping[32] = {
+  0x00, 0x7F, 0x01, 0x01, 0x11, 0x09, 0x09, 0x01,
+  0xFF, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+  0x00, 0xFC, 0x00, 0x00, 0x10, 0x10, 0x20, 0x00,
+  0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+//  显示汉字 "速"
+const uint8_t glyph_su[32] = {
+  0x00, 0x20, 0x17, 0x10, 0x03, 0x02, 0xF2, 0x13,
+  0x10, 0x11, 0x12, 0x14, 0x10, 0x28, 0x47, 0x00,
+  0x40, 0x40, 0xFC, 0x40, 0xF8, 0x48, 0x48, 0xF8,
+  0xE0, 0x50, 0x48, 0x44, 0x40, 0x00, 0xFE, 0x00
+};
+
+//  显示汉字 "度"
+const uint8_t glyph_du[32] = {
+  0x01, 0x00, 0x3F, 0x22, 0x22, 0x3F, 0x22, 0x22,
+  0x23, 0x20, 0x2F, 0x24, 0x42, 0x41, 0x86, 0x38,
+  0x00, 0x80, 0xFE, 0x20, 0x20, 0xFC, 0x20, 0x20,
+  0xE0, 0x00, 0xF0, 0x10, 0x20, 0xC0, 0x30, 0x0E
+};
+
+//  显示汉字 "垂"
+const uint8_t glyph_chui[32] = {
+  0x00, 0x00, 0x3F, 0x01, 0x01, 0x7F, 0x09, 0x09,
+  0xFF, 0x09, 0x09, 0x7F, 0x01, 0x01, 0x3F, 0x00,
+  0x10, 0xF8, 0x00, 0x00, 0x00, 0xFC, 0x20, 0x20,
+  0xFE, 0x20, 0x20, 0xFC, 0x00, 0x00, 0xF8, 0x00
+};
+
+//  显示汉字 "直"
+const uint8_t glyph_zhi3[32] = {
+  0x01, 0x01, 0x7F, 0x01, 0x1F, 0x10, 0x10, 0x1F,
+  0x10, 0x1F, 0x10, 0x1F, 0x10, 0x10, 0xFF, 0x00,
+  0x00, 0x00, 0xFC, 0x00, 0xF0, 0x10, 0x10, 0xF0,
+  0x10, 0xF0, 0x10, 0xF0, 0x10, 0x10, 0xFE, 0x00
+};
+
+//  显示汉字 "描"
+const uint8_t glyph_miao[32] = {
+  0x10, 0x10, 0x13, 0x10, 0xFC, 0x10, 0x11, 0x15,
+  0x19, 0x31, 0xD1, 0x11, 0x11, 0x11, 0x51, 0x21,
+  0x88, 0x88, 0xFE, 0x88, 0x88, 0x00, 0xFC, 0x24,
+  0x24, 0x24, 0xFC, 0x24, 0x24, 0x24, 0xFC, 0x04
+};
+
+//  显示汉字 "其"
+const uint8_t glyph_qi[32] = {
+  0x08, 0x08, 0x7F, 0x08, 0x08, 0x0F, 0x08, 0x08,
+  0x0F, 0x08, 0x08, 0xFF, 0x00, 0x08, 0x10, 0x20,
+  0x20, 0x20, 0xFC, 0x20, 0x20, 0xE0, 0x20, 0x20,
+  0xE0, 0x20, 0x20, 0xFE, 0x00, 0x20, 0x10, 0x08
+};
+
+//  显示汉字 "据"
+const uint8_t glyph_ju[32] = {
+  0x20, 0x23, 0x22, 0x22, 0xFB, 0x22, 0x22, 0x2B,
+  0x32, 0xE2, 0x22, 0x22, 0x22, 0x24, 0xA4, 0x48,
+  0x00, 0xFC, 0x04, 0x04, 0xFC, 0x20, 0x20, 0xFE,
+  0x20, 0x20, 0xFC, 0x84, 0x84, 0x84, 0xFC, 0x84
+};
+
+//  显示汉字 "无"
+const uint8_t glyph_wu[32] = {
+  0x00, 0x3F, 0x02, 0x02, 0x02, 0x02, 0x7F, 0x04,
+  0x04, 0x04, 0x08, 0x08, 0x10, 0x20, 0x40, 0x80,
+  0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0xFC, 0x80,
+  0x80, 0x80, 0x80, 0x80, 0x84, 0x84, 0x7C, 0x00
+};
+
+//  显示汉字 "信"
+const uint8_t glyph_xin[32] = {
+  0x08, 0x08, 0x0B, 0x10, 0x10, 0x31, 0x30, 0x50,
+  0x91, 0x10, 0x10, 0x11, 0x11, 0x11, 0x11, 0x11,
+  0x40, 0x20, 0xFE, 0x00, 0x00, 0xFC, 0x00, 0x00,
+  0xFC, 0x00, 0x00, 0xFC, 0x04, 0x04, 0xFC, 0x04
+};
+
+// 显示汉字 "接"
+const uint8_t glyph_jie[32] = {
+  0x10, 0x10, 0x13, 0x10, 0xFD, 0x10, 0x17, 0x10,
+  0x18, 0x37, 0xD0, 0x11, 0x10, 0x10, 0x51, 0x26,
+  0x80, 0x40, 0xFC, 0x00, 0x08, 0x90, 0xFE, 0x40,
+  0x40, 0xFE, 0x88, 0x08, 0x90, 0x60, 0x98, 0x04
+};
+
+//  显示汉字 "收"
+const uint8_t glyph_shou[32] = {
+  0x08, 0x08, 0x48, 0x48, 0x48, 0x49, 0x4A, 0x48,
+  0x48, 0x58, 0x68, 0x48, 0x08, 0x08, 0x09, 0x0A,
+  0x40, 0x40, 0x40, 0x80, 0xFE, 0x08, 0x88, 0x88,
+  0x88, 0x50, 0x50, 0x20, 0x50, 0x88, 0x04, 0x02
+};
+
+//  显示汉字 "数"
+const uint8_t glyph_shu[32] = {
+  0x08, 0x49, 0x2A, 0x08, 0xFF, 0x2A, 0x49, 0x88,
+  0x10, 0xFE, 0x22, 0x42, 0x64, 0x18, 0x34, 0xC2,
+  0x20, 0x20, 0x20, 0x3E, 0x44, 0x44, 0x44, 0xA4,
+  0x28, 0x28, 0x10, 0x10, 0x28, 0x28, 0x44, 0x82
+};
+
+//  显示汉字 "经"
+const uint8_t glyph_jing[32] = {
+  0x10, 0x11, 0x20, 0x24, 0x44, 0xF8, 0x10, 0x23,
+  0x40, 0xFD, 0x40, 0x00, 0x1C, 0xE0, 0x43, 0x00,
+  0x00, 0xFC, 0x08, 0x10, 0x30, 0x48, 0x84, 0x02,
+  0x00, 0xFC, 0x20, 0x20, 0x20, 0x20, 0xFE, 0x00
+};
+
+//  显示汉字 "纬"
+const uint8_t glyph_wei[32] = {
+  0x10, 0x10, 0x20, 0x25, 0x44, 0xF8, 0x10, 0x20,
+  0x40, 0xFD, 0x40, 0x00, 0x1C, 0xE0, 0x40, 0x00,
+  0x20, 0x20, 0x20, 0xFE, 0x20, 0x20, 0xFC, 0x20,
+  0x20, 0xFE, 0x22, 0x22, 0x2A, 0x24, 0x20, 0x20
+};
+
+//  显示汉字 "操"
+const uint8_t glyph_cao[32] = {
+  0x23, 0x22, 0x22, 0x23, 0xF8, 0x27, 0x24, 0x2C,
+  0x37, 0xE0, 0x2F, 0x21, 0x22, 0x24, 0xB8, 0x40,
+  0xF8, 0x08, 0x08, 0xF8, 0x00, 0xBC, 0xA4, 0xA4,
+  0xBC, 0x40, 0xFE, 0x60, 0x50, 0x48, 0x46, 0x40
+};
+
+//  显示汉字 "作"
+const uint8_t glyph_zuo[32] = {
+  0x09, 0x09, 0x09, 0x11, 0x12, 0x32, 0x34, 0x50,
+  0x90, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+  0x00, 0x00, 0x00, 0xFE, 0x80, 0x80, 0x80, 0xF8,
+  0x80, 0x80, 0x80, 0xFC, 0x80, 0x80, 0x80, 0x80
+};
+
+//  显示汉字 "高"
+const uint8_t glyph_gao[32] = {
+  0x02, 0x01, 0xFF, 0x00, 0x0F, 0x08, 0x08, 0x0F,
+  0x00, 0x7F, 0x40, 0x4F, 0x48, 0x48, 0x4F, 0x40,
+  0x00, 0x00, 0xFE, 0x00, 0xE0, 0x20, 0x20, 0xE0,
+  0x00, 0xFC, 0x04, 0xE4, 0x24, 0x24, 0xE4, 0x0C
+};
+
+//  显示汉字 "上"
+const uint8_t glyph_shang[32] = {
+  0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x02,
+  0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0xFF, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0x00
+};
+
+//  显示汉字 "下"
+const uint8_t glyph_xia[32] = {
+  0x00, 0xFF, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+  0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+  0x00, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x40, 0x20,
+  0x10, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+//  显示汉字 "一"
+const uint8_t glyph_yi[32] = {
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+//  显示汉字 "页"
+const uint8_t glyph_ye[32] = {
+  0x00, 0x7F, 0x02, 0x04, 0x1F, 0x10, 0x11, 0x11,
+  0x11, 0x11, 0x11, 0x12, 0x02, 0x04, 0x18, 0x60,
+  0x00, 0xFC, 0x00, 0x00, 0xF0, 0x10, 0x10, 0x10,
+  0x10, 0x10, 0x10, 0x90, 0x40, 0x20, 0x10, 0x08
+};
+
+//  显示汉字 "止"
+const uint8_t glyph_zhi[32] = {
+  0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x11, 0x11,
+  0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0xFF, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0x00
+};
+
+//  显示汉字 "停"
+const uint8_t glyph_ting[32] = {
+  0x10, 0x10, 0x17, 0x20, 0x23, 0x62, 0x63, 0xA0,
+  0x2F, 0x28, 0x23, 0x20, 0x20, 0x20, 0x21, 0x20,
+  0x80, 0x40, 0xFC, 0x00, 0xF8, 0x08, 0xF8, 0x00,
+  0xFE, 0x02, 0xF8, 0x40, 0x40, 0x40, 0x40, 0x80
+};
+
+//  显示汉字 "扫"
+const uint8_t glyph_sao[32] = {
+  0x10, 0x10, 0x13, 0x10, 0xFC, 0x10, 0x10, 0x15,
+  0x18, 0x30, 0xD0, 0x10, 0x10, 0x13, 0x50, 0x20,
+  0x00, 0x00, 0xFC, 0x04, 0x04, 0x04, 0x04, 0xFC,
+  0x04, 0x04, 0x04, 0x04, 0x04, 0xFC, 0x04, 0x00
+};
+
+//  显示汉字 "人"
+const uint8_t glyph_ren[32] = {
+  0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02,
+  0x04, 0x04, 0x08, 0x08, 0x10, 0x20, 0x40, 0x80,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x80,
+  0x40, 0x40, 0x20, 0x20, 0x10, 0x08, 0x04, 0x02
+};
+
+//  显示汉字 "机"
+const uint8_t glyph_ji[32] = {
+  0x10, 0x11, 0x11, 0x11, 0xFD, 0x11, 0x31, 0x39,
+  0x55, 0x55, 0x91, 0x11, 0x11, 0x12, 0x12, 0x14,
+  0x00, 0xF0, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+  0x10, 0x10, 0x10, 0x12, 0x12, 0x12, 0x0E, 0x00
+};
+
+//  显示汉字 "员"
+const uint8_t glyph_yuan[32] = {
+  0x00, 0x1F, 0x10, 0x10, 0x1F, 0x00, 0x3F, 0x20,
+  0x20, 0x21, 0x21, 0x21, 0x02, 0x04, 0x18, 0xE0,
+  0x00, 0xF0, 0x10, 0x10, 0xF0, 0x00, 0xF8, 0x08,
+  0x08, 0x08, 0x08, 0x08, 0xC0, 0x30, 0x08, 0x04
+};
+
+//  显示冒号
+const uint8_t glyph_colon[32] = {
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18,
+  0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+
+// ========== 语言选择新增汉字点阵（用户提供） ==========
+// 选
+const uint8_t glyph_xuan[32] = {
+  0x00, 0x22, 0x12, 0x13, 0x04, 0x00, 0xF7, 0x11, 0x11, 0x11, 0x12, 0x12, 0x14, 0x28, 0x47, 0x00,
+  0x40, 0x40, 0x40, 0xF8, 0x40, 0x40, 0xFC, 0x20, 0x20, 0x20, 0x24, 0x24, 0x1C, 0x00, 0xFE, 0x00
+};
+
+// 择
+const uint8_t glyph_ze[32] = {
+  0x20, 0x27, 0x22, 0x21, 0xF0, 0x20, 0x21, 0x26, 0x30, 0xE3, 0x20, 0x20, 0x27, 0x20, 0xA0, 0x40,
+  0x00, 0xF8, 0x08, 0x10, 0xA0, 0x40, 0xB0, 0x4E, 0x40, 0xF8, 0x40, 0x40, 0xFC, 0x40, 0x40, 0x40
+};
+
+// 语
+const uint8_t glyph_yu[32] = {
+  0x00, 0x47, 0x20, 0x20, 0x03, 0x00, 0xE0, 0x27, 0x20, 0x20, 0x23, 0x22, 0x2A, 0x32, 0x23, 0x02,
+  0x00, 0xFC, 0x40, 0x40, 0xF8, 0x88, 0x88, 0xFE, 0x00, 0x00, 0xF8, 0x08, 0x08, 0x08, 0xF8, 0x08
+};
+
+// 言
+const uint8_t glyph_yan[32] = {
+  0x02, 0x01, 0xFF, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x20, 0x20, 0x3F, 0x20,
+  0x00, 0x00, 0xFE, 0x00, 0x00, 0xF8, 0x00, 0x00, 0xF8, 0x00, 0x00, 0xF8, 0x08, 0x08, 0xF8, 0x08
+};
+
+// 中
+const uint8_t glyph_zhong[32] = {
+  0x01, 0x01, 0x01, 0x01, 0x3F, 0x21, 0x21, 0x21, 0x21, 0x21, 0x3F, 0x21, 0x01, 0x01, 0x01, 0x01,
+  0x00, 0x00, 0x00, 0x00, 0xF8, 0x08, 0x08, 0x08, 0x08, 0x08, 0xF8, 0x08, 0x00, 0x00, 0x00, 0x00
+};
+
+// 文
+const uint8_t glyph_wen[32] = {
+  0x02, 0x01, 0x01, 0xFF, 0x10, 0x10, 0x08, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x30, 0xC0,
+  0x00, 0x00, 0x00, 0xFE, 0x10, 0x10, 0x20, 0x20, 0x40, 0x80, 0x00, 0x80, 0x40, 0x20, 0x18, 0x06
+};
+
+// ========== 屏幕引脚 ==========
+#define TFT_CS   15
+#define TFT_DC   2
+#define TFT_RST  -1
+#define TFT_MOSI 13
+#define TFT_SCLK 14
+#define TFT_BL   27
+
+// ========== 触摸引脚 ==========
+#define TOUCH_CS  33
+#define SPI_MISO  12
+
+// ========== 蜂鸣器引脚 ==========
+#define BUZZER_PIN 32
+
+// 触摸压力阈值（根据实测调整）
+#define TOUCH_THRESHOLD 50
+
+// 两点校准参数（基于您提供的四个角落数据，请根据实际屏幕微调）
+#define TOUCH_X_MIN 143   // 右边缘（对应屏幕X最大值）
+#define TOUCH_X_MAX 1875  // 左边缘（对应屏幕X最小值）
+#define TOUCH_Y_MIN 122   // 下边缘（对应屏幕Y最大值）
+#define TOUCH_Y_MAX 1900  // 上边缘（对应屏幕Y最小值）
+
+// 屏幕对象
+Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, -1);
+Arduino_GFX *gfx = new Arduino_ST7796(bus, TFT_RST, 0, true);
+
+// 颜色定义
+#define BLACK   gfx->color565(0, 0, 0)            // 黑色
+#define WHITE   gfx->color565(255, 255, 255)      // 白色
+#define GREEN   gfx->color565(0, 230, 0)          // 绿色
+#define YELLOW  gfx->color565(230, 230, 0)        // 黄色
+#define BLUE    gfx->color565(200, 30, 0)          // 蓝色
+#define PURPLE  gfx->color565(140, 10, 140)        // 紫色
+#define HIGHLIGHT   gfx->color565(10, 200, 230)    // 高亮：浅青蓝
+#define WARNING     gfx->color565(230, 150, 10)    // 警告：暖黄
+#define ERROR_RED   gfx->color565(255, 60, 60)    // 错误红
+#define NORMAL_GREEN gfx->color565(10, 220, 120)   // 正常绿
+#define RED         gfx->color565(255, 15, 15)    // 红反转 → 青蓝
+
+
+// 绘制汉字
+void drawChineseChar(int x, int y, const uint8_t *bitmap, uint16_t color) {
+  for (int row = 0; row < 16; row++) {
+    uint8_t high = bitmap[row];
+    uint8_t low = bitmap[row + 16];
+    
+    for (int col = 0; col < 8; col++) {
+      if (high & (1 << (7 - col))) {
+        gfx->drawPixel(x + col, y + row, color);
+      }
+      if (low & (1 << (7 - col))) {
+        gfx->drawPixel(x + col + 8, y + row, color);
+      }
+    }
+  }
+}
+
+// ========== 显示区域设置 ==========
+#define START_X       10          // 起始X坐标
+#define START_Y       10          // 起始Y坐标
+#define LINE_HEIGHT   20          // 行高（像素）
+#define FIELD_COUNT   9           // 要显示的字段数量
+
+// ========== 多设备存储配置 ==========
+#define MAX_UAV_COUNT 10
+
+typedef struct {
+  String osid;
+  String modelDisplay;
+  float speedH;
+  float speedV;
+  float lng;
+  float lat;
+  float height;
+  float opLng;
+  float opLat;
+} UAVData;
+
+UAVData uavList[MAX_UAV_COUNT];
+int uavCount = 0;
+int selectedIndex = -1;
+
+// ========== 机型库（完整版）==========
+
+typedef struct {
+    const char* code;
+    const char* model;
+    const char* brand;
+} UAVModel;
+
+UAVModel uavModels[] = {
+    // ========== 大疆 (DJI) ==========
+    {"1581F446", "Agras T10/T30", "DJI"},
+    {"1581F574", "Agras T20P/T40", "DJI"},
+    {"1581F6BU", "Agras T50", "DJI"},
+    {"1581F836", "Agras T25P", "DJI"},
+    {"1581F8ZX", "Agras T70", "DJI"},
+    {"1581F8ZL", "Agras T100", "DJI"},
+    {"1581FAE3", "Agras T100S", "DJI"},
+    {"1581F3YT", "Air 2S", "DJI"},
+    {"1581F6N8", "Air 3", "DJI"},
+    {"1581F895", "Air 3S", "DJI"},
+    {"1581F4QW", "Avata", "DJI"},
+    {"1581F6W8", "Avata 2", "DJI"},
+    {"1581FBLK", "Avata 360 (DVN3NT)", "DJI"},
+    {"1581FA8J", "Avata 360 (DVN3XT)", "DJI"},
+    {"1581F7V2", "Flip", "DJI"},
+    {"1581F7C6", "FlyCart 30", "DJI"},
+    {"1581FAN4", "FlyCart 100", "DJI"},
+    {"1581F37Q", "FPV", "DJI"},
+    {"1581F4Z4", "Inspire 3", "DJI"},
+    {"1581F4BN", "M30", "DJI"},
+    {"1581F5BL", "M30 Dock version", "DJI"},
+    {"1581F5BK", "M30T", "DJI"},
+    {"1581F62H", "M30T", "DJI"},
+    {"1581F5BM", "M30T Dock version", "DJI"},
+    {"1581F1ZN", "M300 RTK", "DJI"},
+    {"1581F6GK", "M350 RTK", "DJI"},
+    {"1581F6GK", "Matrice 350 RTK", "DJI"},          // 保留两个版本
+    {"1581F8DB", "Matrice 400", "DJI"},
+    {"1581F7FV", "Matrice 4E", "DJI"},
+    {"1581F7K3", "Matrice 4T", "DJI"},
+    {"1581F9HE", "Matrice 4T", "DJI"},
+    {"1581F8HH", "Matrice 4D", "DJI"},
+    {"1581F8HG", "Matrice 4TD", "DJI"},
+    {"1581F9F4", "Matrice 4TD", "DJI"},
+    {"1581F6QA", "M3D", "DJI"},
+    {"1581F5FH", "M3E", "DJI"},
+    {"1581F5FK", "M3M", "DJI"},
+    {"1581F5FJ", "M3T", "DJI"},
+    {"1581F6Q8", "M3TD", "DJI"},
+    {"1581FBEX", "M3TA", "DJI"},
+    {"1581F4GC", "Mavic 2 Enterprise Advanced", "DJI"},
+    {"1581F163", "Mavic 2 Pro", "DJI"},
+    {"1581F0M6", "Mavic 2 Zoom", "DJI"},
+    {"1581F45T", "Mavic 3", "DJI"},
+    {"1581F4QZ", "Mavic 3 Cine", "DJI"},
+    {"1581F67P", "Mavic 3 Classic", "DJI"},
+    {"1581F67Q", "Mavic 3M", "DJI"},
+    {"1581F6MK", "Mavic 3 Pro Cine", "DJI"},
+    {"1581F8LQ", "Mavic 4 Pro 64GB", "DJI"},
+    {"1581F986", "Mavic 4 Pro 512GB", "DJI"},
+    {"1581F1WN", "Mavic Air 2", "DJI"},
+    {"1581F3N3", "Mavic Air 2", "DJI"},
+    {"1581F6CD", "Mini 2 SE", "DJI"},
+    {"1581F5YH", "Mini 3", "DJI"},
+    {"1581F4XF", "Mini 3 Pro", "DJI"},
+    {"1581F6Z9", "Mini 4 Pro", "DJI"},
+    {"1581F8PJ", "Mini 4K", "DJI"},
+    {"1581F9DE", "Mini 5 Pro", "DJI"},                 // 原始C数组里的
+    {"1581FANL", "Mini 5 Pro (O4+ Transmission)", "DJI"}, // 新数据里的另一版本
+    {"1581F87L", "Neo", "DJI"},
+    {"1581FA6Q", "Neo 2", "DJI"},
+    {"1581F11V", "Phantom 4 Pro V2.0", "DJI"},
+    {"1581F0UY", "Phantom 4 RTK", "DJI"},
+
+   // 新增
+
+    {"1581F7EZ", "T60", "DJI"},
+    {"1581F0AB", "Zenmuse X5S", "DJI"},
+    {"1581F09Y", "Inspire 2", "DJI"},
+    {"1581F08Q", "Mavic", "DJI"}, 
+    {"1581F67Q", "Mavic 3 Pro", "DJI"},
+    {"1581F1SZ", "Mini", "DJI"},
+    {"1581FP76", "Phantom 3 Advanced", "DJI"},  
+    {"1581F07D", "Phantom 4", "DJI"},
+    {"1581F0TQ", "Tello", "DJI"},
+
+    // ========== 道通智能 (Autel Robotics) ==========
+    {"1748FEV4", "Autel Alpha", "Autel"},
+    {"1748CJD2", "Dragonfish Lite", "Autel"},          // 原为 Lite，补全产品线名称
+    {"1748CJD3", "Dragonfish Pro", "Autel"},
+    {"1748CJD1", "Dragonfish Standard", "Autel"},
+    {"1748CHL7", "EVO II", "Autel"},                   // 两处存在，均已体现
+    {"1748CHL2", "EVO II", "Autel"},
+    {"1748CHL7", "EVO II DUAL 640T RUG", "Autel"},     // 保留双版本
+    {"1748FEV2", "EVO II V3", "Autel"},
+    {"1748CHL7", "EVO II V3", "Autel"},                // 新数据中 EVO II V3 也用此code，另增一条
+    {"1748CLT0", "EVO Lite", "Autel"},
+    {"1748CLTG", "EVO Lite", "Autel"},
+    {"1748CLTC", "EVO Lite+", "Autel"},
+    {"1748FEV3", "EVO Max/MDX-1", "Autel"},            // 合并表示
+    {"1748CNAG", "EVO Nano", "Autel"},
+    {"1748CNA0", "EVO Nano", "Autel"},
+
+    // ========== 派诺特 (Parrot) ==========
+    {"1588E040", "ANAMK3 (Anafi AI)", "Parrot"},
+    {"PF727078", "Mambo FLY", "Parrot"},
+    {"PF723000", "Rolling Spider", "Parrot"},
+    {"11223344", "Anafi", "Parrot"},
+    {"44332211", "Anafi USA", "Parrot"},
+
+    // ========== 昊翔 (Yuneec) ==========
+    {"YUNTYH3EU", "Typhoon H3", "Yuneec"},
+    {"YUNH5ETWET", "H520 Hexacopter", "Yuneec"},
+    {"YUNQ4KPUS", "Q500 4K Typhoon", "Yuneec"},
+    {"YUNH920202EU", "Tornado H920", "Yuneec"},
+
+    // ========== 斯凯迪奥 (Skydio) ==========
+    {"P208904", "Skydio 2/2+", "Skydio"},
+    {"SDR35V1", "Skydio X2", "Skydio"},
+    {"SDR21V1", "Skydio X2E", "Skydio"},
+    {"SR47PCV", "Skydio X10", "Skydio"},
+
+    // ========== 其他品牌 (Others) ==========
+    {"1973FR1M", "FrID", "FrSky"},                     // 原数据为 FrSky 品牌，单独列出更准确
+    {"99999999", "Custom DIY", "Other"},
+};
+
+
+const int MODEL_COUNT = sizeof(uavModels) / sizeof(uavModels[0]);
+
+// ========== 信号状态 ==========
+unsigned long lastDataTime = 0;
+bool lastSignalState = false;
+
+// ========== 串口接收缓冲区 ==========
+String lineBuffer = "";
+
+// ========== 触摸状态 ==========
+bool wasTouched = false;
+unsigned long lastTouchTime = 0;
+int pressedButton = 0; // 0: none, 1: Prev, 2: Scan/Stop, 3: Next
+
+// ========== 蜂鸣器控制 ==========
+unsigned long buzzerUntil = 0;  // 蜂鸣器关闭的时间戳（毫秒）
+
+// ========== 数据接收开关 ==========
+bool receivingEnabled = true;    // 新增：是否处理接收到的数据
+
+// ========== 语言选择 ==========
+bool useChinese = true;
+
+// 函数声明
+String getModelFromOsid(const String& osid);
+int getOrCreateUAVIndex(const String& osid);
+void drawListBorder();
+void showStatus(const char* text, uint16_t color);
+void updateDisplay();
+void selectPrev();
+void selectNext();
+void toggleReceiving();    // 新增：切换接收状态
+uint16_t readTouchChannel(uint8_t cmd);
+void buzz(unsigned long duration);
+void drawLanguageSelection();  // 启动蜂鸣器鸣响 duration 毫秒
+
+// ========== 工具函数 ==========
+String getModelFromOsid(const String& osid) {
+  if (osid.length() < 8) return "Unknown";
+  String prefix = osid.substring(0, 8);
+  for (int i = 0; i < MODEL_COUNT; i++) {
+    if (prefix.equalsIgnoreCase(uavModels[i].code)) {
+      String result = uavModels[i].model;
+      result += " (";
+      result += uavModels[i].brand;
+      result += ")";
+      return result;
+    }
+  }
+  return "Unknown";
+}
+
+int getOrCreateUAVIndex(const String& osid) {
+  for (int i = 0; i < uavCount; i++) {
+    if (uavList[i].osid == osid) return i;
+  }
+  if (uavCount < MAX_UAV_COUNT) {
+    int newIndex = uavCount;
+    uavList[newIndex].osid = osid;
+    uavList[newIndex].modelDisplay = "Unknown";
+    uavList[newIndex].speedH = 0.0;
+    uavList[newIndex].speedV = 0.0;
+    uavList[newIndex].lng = 0.0;
+    uavList[newIndex].lat = 0.0;
+    uavList[newIndex].height = 0.0;
+    uavList[newIndex].opLng = 0.0;
+    uavList[newIndex].opLat = 0.0;
+    uavCount++;
+    return newIndex;
+  } else {
+    return -1;
+  }
+}
+
+void drawListBorder() {
+  // 已删除白线
+}
+
+void showStatus(const char* text, uint16_t color) {
+  int y = START_Y + LINE_HEIGHT * FIELD_COUNT;
+  int w = gfx->width() - START_X * 2;
+  gfx->fillRect(START_X, y, w, LINE_HEIGHT, BLACK);
+  
+  // 显示中文状态
+  if (useChinese) {
+    if (strcmp(text, "无信号") == 0) {
+      int x = START_X + (w - 16 * 4) / 2;
+      drawChineseChar(x, y + 2, glyph_wu, color);
+      drawChineseChar(x + 16, y + 2, glyph_xin, color);
+      drawChineseChar(x + 32, y + 2, glyph_hao, color);
+    } else if (strcmp(text, "接收数据") == 0) {
+      int x = START_X + (w - 16 * 4) / 2;
+      drawChineseChar(x, y + 2, glyph_jie, color);
+      drawChineseChar(x + 16, y + 2, glyph_shou, color);
+      drawChineseChar(x + 32, y + 2, glyph_shu, color);
+      drawChineseChar(x + 48, y + 2, glyph_ju, color);
+    } else {
+      // 其他中文备用
+      gfx->setCursor(START_X + 10, y + 2);
+      gfx->setTextColor(color, BLACK);
+      gfx->setTextSize(2);
+      gfx->print(text);
+    }
+  } else {
+    // 英文版本
+    int textWidth = strlen(text) * 12;
+    int x = START_X + (w - textWidth) / 2;
+    if (x < START_X) x = START_X;
+    gfx->setCursor(x, y + 2);
+    gfx->setTextColor(color, BLACK);
+    gfx->setTextSize(2);
+    gfx->print(text);
+  }
+  
+  if (lastDataTime != 0) drawListBorder();
+}
+
+// ========== 核心显示函数 ==========
+void updateDisplay() {
+  gfx->fillRect(START_X, START_Y, gfx->width() - START_X * 2, LINE_HEIGHT * FIELD_COUNT, BLACK);
+
+  if (selectedIndex >= 0 && selectedIndex < uavCount) {
+    UAVData& uav = uavList[selectedIndex];
+    gfx->setTextSize(2);
+    int y = START_Y;
+    
+    if (useChinese) {
+      // 中文显示
+    // 显示 SN
+      gfx->setCursor(START_X, y + 2);      // 修改：y+2
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("SN");
+      drawChineseChar(START_X + 24, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 40, y + 2);     // 修改
+      gfx->setTextColor(GREEN, BLACK);
+      gfx->println(uav.osid);
+      y += LINE_HEIGHT;
+
+    // 显示型号
+      gfx->setCursor(START_X, y + 2);      // 修改
+      gfx->setTextColor(WHITE, BLACK);
+      drawChineseChar(START_X, y + 2, glyph_xing, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_hao, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 48, y + 2);      // 修改
+      gfx->setTextColor(YELLOW, BLACK);
+      if (uav.modelDisplay.length() > 18) {
+        gfx->println(uav.modelDisplay.substring(0, 15) + "...");
+      } else {
+        gfx->println(uav.modelDisplay);
+      }
+      y += LINE_HEIGHT;
+
+
+    // 显示水平速度
+      drawChineseChar(START_X, y + 2, glyph_shui, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_ping, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_su, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 80, y + 2);
+      if (uav.speedH < 10.0) gfx->setTextColor(GREEN, BLACK);
+      else if (uav.speedH > 15.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.speedH, 1);
+      gfx->println(" m/s");
+      y += LINE_HEIGHT;
+
+
+    // 显示垂直速度
+      drawChineseChar(START_X, y + 2, glyph_chui, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_zhi3, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_su, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 80, y + 2);     // 修改
+      if (uav.speedV < 2.0) gfx->setTextColor(GREEN, BLACK);
+      else if (uav.speedV > 5.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.speedV, 1);
+      gfx->println(" m/s");
+      y += LINE_HEIGHT;
+
+   // 显示高度
+      drawChineseChar(START_X, y + 2, glyph_gao, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 48, y + 2);
+      if (uav.height < 120.0) gfx->setTextColor(BLUE, BLACK);
+      else if (uav.height > 120.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.height, 1);
+      gfx->println(" m");
+      y += LINE_HEIGHT;
+
+    // 显示无人机经度
+      drawChineseChar(START_X, y + 2, glyph_wu, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_ren, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_ji, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_jing, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 80, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(PURPLE, BLACK);
+      gfx->println(uav.lng, 6);
+      y += LINE_HEIGHT;
+
+    // 显示无人机纬度
+      drawChineseChar(START_X, y + 2, glyph_wu, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_ren, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_ji, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_wei, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 80, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(PURPLE, BLACK);
+      gfx->println(uav.lat, 6);
+      y += LINE_HEIGHT;
+
+    // 显示操作员经度
+      drawChineseChar(START_X, y + 2, glyph_cao, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_zuo, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_yuan, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_jing, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 80, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(BLUE, BLACK);
+      gfx->println(uav.opLng, 6);
+      y += LINE_HEIGHT;
+
+    // 显示操作员纬度
+      drawChineseChar(START_X, y + 2, glyph_cao, WHITE);
+      drawChineseChar(START_X + 16, y + 2, glyph_zuo, WHITE);
+      drawChineseChar(START_X + 32, y + 2, glyph_yuan, WHITE);
+      drawChineseChar(START_X + 48, y + 2, glyph_wei, WHITE);
+      drawChineseChar(START_X + 64, y + 2, glyph_du, WHITE);
+      drawChineseChar(START_X + 80, y + 2, glyph_colon, WHITE);
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(BLUE, BLACK);
+      gfx->println(uav.opLat, 6);
+    } else {
+      // 英文显示
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("SN:");
+      gfx->setCursor(START_X + 40, y + 2);
+      gfx->setTextColor(GREEN, BLACK);
+      gfx->println(uav.osid);
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Model:");
+      gfx->setCursor(START_X + 48, y + 2);
+      gfx->setTextColor(YELLOW, BLACK);
+      if (uav.modelDisplay.length() > 18) {
+        gfx->println(uav.modelDisplay.substring(0, 15) + "...");
+      } else {
+        gfx->println(uav.modelDisplay);
+      }
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("H.Speed:");
+      gfx->setCursor(START_X + 80, y + 2);
+      if (uav.speedH < 10.0) gfx->setTextColor(GREEN, BLACK);
+      else if (uav.speedH > 15.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.speedH, 1);
+      gfx->println(" m/s");
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("V.Speed:");
+      gfx->setCursor(START_X + 80, y + 2);
+      if (uav.speedV < 2.0) gfx->setTextColor(GREEN, BLACK);
+      else if (uav.speedV > 5.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.speedV, 1);
+      gfx->println(" m/s");
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Height:");
+      gfx->setCursor(START_X + 48, y + 2);
+      if (uav.height < 120.0) gfx->setTextColor(BLUE, BLACK);
+      else if (uav.height > 120.0) gfx->setTextColor(RED, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print(uav.height, 1);
+      gfx->println(" m");
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("UAV Lng:");
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(PURPLE, BLACK);
+      gfx->println(uav.lng, 6);
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("UAV Lat:");
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(PURPLE, BLACK);
+      gfx->println(uav.lat, 6);
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Op Lng:");
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(BLUE, BLACK);
+      gfx->println(uav.opLng, 6);
+      y += LINE_HEIGHT;
+
+      gfx->setCursor(START_X, y + 2);
+      gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Op Lat:");
+      gfx->setCursor(START_X + 96, y + 2);
+      gfx->setTextColor(BLUE, BLACK);
+      gfx->println(uav.opLat, 6);
+    }
+  }
+
+  // 状态栏
+  if (lastDataTime == 0 || millis() - lastDataTime > 3000) {
+    if (useChinese) {
+      showStatus("无信号", RED);
+    } else {
+      showStatus("No Signal", RED);
+    }
+    lastSignalState = false;
+  } else {
+    if (useChinese) {
+      showStatus("接收数据", GREEN);
+    } else {
+      showStatus("Receiving", GREEN);
+    }
+    lastSignalState = true;
+  }
+
+  // 设备列表
+  int listStartY = START_Y + LINE_HEIGHT * 10;
+  int listWidth = gfx->width() - START_X * 2;
+  int listHeight = LINE_HEIGHT * MAX_UAV_COUNT;
+  gfx->fillRect(START_X, listStartY, listWidth, listHeight, BLACK);
+
+  if (lastDataTime != 0) {
+    drawListBorder();
+    gfx->setTextSize(1);
+    for (int i = 0; i < MAX_UAV_COUNT; i++) {
+      int itemY = listStartY + i * LINE_HEIGHT;
+      int cursorY = itemY + (LINE_HEIGHT - 8) / 2;
+      gfx->setCursor(START_X, cursorY);
+      if (i == selectedIndex) {
+        gfx->setTextColor(GREEN, BLACK);
+      } else {
+        gfx->setTextColor(WHITE, BLACK);
+      }
+      gfx->print(" ");
+      gfx->print(i + 1);
+      gfx->print("# ");
+      if (i < uavCount) {
+        gfx->print("(");
+        gfx->print(uavList[i].osid);
+        gfx->print(")");
+      } else {
+        gfx->print("(--)");
+      }
+    }
+
+    // 底部操作栏
+    int bottomY = listStartY + listHeight + 4;
+    int bottomHeight = LINE_HEIGHT;
+    int bottomWidth = gfx->width() - START_X * 2;
+    gfx->fillRect(START_X, bottomY, bottomWidth, bottomHeight, BLACK);
+    gfx->setTextSize(2);
+
+    // 三个按钮，平分宽度
+    int btnWidth = bottomWidth / 3;
+
+    // Prev 按钮
+    if (useChinese) {
+      int x1 = START_X + (btnWidth - 16 * 3) / 2;
+      if (pressedButton == 1) {
+        drawChineseChar(x1, bottomY + 2, glyph_shang, YELLOW);
+        drawChineseChar(x1 + 16, bottomY + 2, glyph_yi, YELLOW);
+        drawChineseChar(x1 + 32, bottomY + 2, glyph_ye, YELLOW);
+      } else {
+        drawChineseChar(x1, bottomY + 2, glyph_shang, WHITE);
+        drawChineseChar(x1 + 16, bottomY + 2, glyph_yi, WHITE);
+        drawChineseChar(x1 + 32, bottomY + 2, glyph_ye, WHITE);
+      }
+    } else {
+      int x1 = START_X + (btnWidth - 4 * 12) / 2;
+      gfx->setCursor(x1, bottomY + 2);
+      if (pressedButton == 1) gfx->setTextColor(YELLOW, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Prev");
+    }
+
+    // Scan/Stop 按钮
+    if (useChinese) {
+      int x2 = START_X + btnWidth + (btnWidth - 16 * 2) / 2;
+      if (pressedButton == 2) {
+        if (receivingEnabled) {
+          drawChineseChar(x2, bottomY + 2, glyph_sao, YELLOW);
+          drawChineseChar(x2 + 16, bottomY + 2, glyph_miao, YELLOW);
+        } else {
+          drawChineseChar(x2, bottomY + 2, glyph_ting, YELLOW);
+          drawChineseChar(x2 + 16, bottomY + 2, glyph_zhi, YELLOW);
+        }
+      } else {
+        if (receivingEnabled) {
+          drawChineseChar(x2, bottomY + 2, glyph_sao, GREEN);
+          drawChineseChar(x2 + 16, bottomY + 2, glyph_miao, GREEN);
+        } else {
+          drawChineseChar(x2, bottomY + 2, glyph_ting, RED);
+          drawChineseChar(x2 + 16, bottomY + 2, glyph_zhi, RED);
+        }
+      }
+    } else {
+      int x2 = START_X + btnWidth + (btnWidth - 4 * 12) / 2;
+      gfx->setCursor(x2, bottomY + 2);
+      if (pressedButton == 2) {
+        gfx->setTextColor(YELLOW, BLACK);
+      } else {
+        gfx->setTextColor(receivingEnabled ? GREEN : RED, BLACK);
+      }
+      if (receivingEnabled) {
+        gfx->print("Scan");
+      } else {
+        gfx->print("Stop");
+      }
+    }
+
+    // Next 按钮
+    if (useChinese) {
+      int x3 = START_X + 2 * btnWidth + (btnWidth - 16 * 3) / 2;
+      if (pressedButton == 3) {
+        drawChineseChar(x3, bottomY + 2, glyph_xia, YELLOW);
+        drawChineseChar(x3 + 16, bottomY + 2, glyph_yi, YELLOW);
+        drawChineseChar(x3 + 32, bottomY + 2, glyph_ye, YELLOW);
+      } else {
+        drawChineseChar(x3, bottomY + 2, glyph_xia, WHITE);
+        drawChineseChar(x3 + 16, bottomY + 2, glyph_yi, WHITE);
+        drawChineseChar(x3 + 32, bottomY + 2, glyph_ye, WHITE);
+      }
+    } else {
+      int x3 = START_X + 2 * btnWidth + (btnWidth - 4 * 12) / 2;
+      gfx->setCursor(x3, bottomY + 2);
+      if (pressedButton == 3) gfx->setTextColor(YELLOW, BLACK);
+      else gfx->setTextColor(WHITE, BLACK);
+      gfx->print("Next");
+    }
+  }
+}
+
+void selectPrev() {
+  if (uavCount == 0) return;
+  selectedIndex--;
+  if (selectedIndex < 0) selectedIndex = uavCount - 1;
+  updateDisplay();
+  Serial.printf("Selected index: %d\n", selectedIndex);
+  buzz(500);
+}// 翻页鸣响0.5秒
+
+void selectNext() {
+  if (uavCount == 0) return;
+  selectedIndex++;
+  if (selectedIndex >= uavCount) selectedIndex = 0;
+  updateDisplay();
+  Serial.printf("Selected index: %d\n", selectedIndex);
+  buzz(500);  // 翻页鸣响0.5秒
+} 
+
+// 新增：切换接收状态函数
+void toggleReceiving() {
+  receivingEnabled = !receivingEnabled;
+  updateDisplay();
+  Serial.printf("Receiving %s\n", receivingEnabled ? "enabled" : "disabled");
+}
+
+void buzz(unsigned long duration) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  buzzerUntil = millis() + duration;
+}
+
+uint16_t readTouchChannel(uint8_t cmd) {
+  SPI.beginTransaction(SPISettings(250000, MSBFIRST, SPI_MODE0));
+  digitalWrite(TOUCH_CS, LOW);
+  delayMicroseconds(5);
+  SPI.transfer(cmd);
+  uint8_t high = SPI.transfer(0x00);
+  uint8_t low  = SPI.transfer(0x00);
+  digitalWrite(TOUCH_CS, HIGH);
+  delayMicroseconds(5);
+  SPI.endTransaction();
+  return ((high << 8) | low) >> 4;
+}
+
+// ========== JSON 解析 ==========
+void parseJSON(String jsonStr) {
+  StaticJsonDocument<1024> doc;
+  DeserializationError error = deserializeJson(doc, jsonStr);
+  if (error) return;
+
+  JsonObject data = doc["data"];
+  if (data.isNull()) return;
+
+  String newOsid = data["osid"].as<String>();
+  if (newOsid.length() == 0) return;
+
+  int idx = getOrCreateUAVIndex(newOsid);
+  if (idx >= 0) {
+    uavList[idx].osid = newOsid;
+    uavList[idx].speedH = data["SpeedHorizontal"] | 0.0;
+    uavList[idx].speedV = data["SpeedVertical"] | 0.0;
+    uavList[idx].lng    = data["Longitude"] | 0.0;
+    uavList[idx].lat    = data["Latitude"] | 0.0;
+    uavList[idx].height = data["Height"] | 0.0;
+    uavList[idx].opLng  = data["OperatorLongitude"] | 0.0;
+    uavList[idx].opLat  = data["OperatorLatitude"] | 0.0;
+    if (uavList[idx].modelDisplay == "Unknown") {
+      uavList[idx].modelDisplay = getModelFromOsid(newOsid);
+    }
+    selectedIndex = idx; // 注意：此行为自动选中最新设备，可根据需求修改
+
+    buzz(500);
+  }
+
+  lastDataTime = millis();
+  updateDisplay();
+}
+
+// ========== 语言选择界面（无边框，仅文字） ==========
+void drawLanguageSelection() {
+  gfx->fillScreen(BLACK);
+  gfx->setTextSize(2);
+  int titleY = 100;
+  // 标题“选择语言”
+  drawChineseChar((gfx->width() - 16*4)/2, titleY, glyph_xuan, WHITE);
+  drawChineseChar((gfx->width() - 16*4)/2 + 16, titleY, glyph_ze, WHITE);
+  drawChineseChar((gfx->width() - 16*4)/2 + 32, titleY, glyph_yu, WHITE);
+  drawChineseChar((gfx->width() - 16*4)/2 + 48, titleY, glyph_yan, WHITE);
+  
+  // 两个按钮区域（无边框，仅文字）
+  int btnW = 120;   // 热区宽度（与原来一致，方便触摸）
+  int btnH = 60;    // 热区高度
+  int btnY = 200;
+  int leftX = (gfx->width() - 2*btnW - 20) / 2;
+  int rightX = leftX + btnW + 20;
+
+  // 中文文字（绿色，无背景框）
+  drawChineseChar(leftX + (btnW - 16*2)/2, btnY + (btnH - 16)/2, glyph_zhong, GREEN);
+  drawChineseChar(leftX + (btnW - 16*2)/2 + 16, btnY + (btnH - 16)/2, glyph_wen, GREEN);
+  
+  // 英文文字（蓝色，无背景框）
+  gfx->setTextSize(2);
+  gfx->setTextColor(BLUE, BLACK);
+  gfx->setCursor(rightX + (btnW - 12*7)/2, btnY + (btnH - 16)/2);
+  gfx->print("English");
+
+  unsigned long startTime = millis();
+  bool selected = false;
+  while (!selected && millis() - startTime < 3000) {
+    digitalWrite(TFT_CS, HIGH);
+    delayMicroseconds(5);
+    uint16_t rawX = readTouchChannel(0xD0);
+    uint16_t rawY = readTouchChannel(0x90);
+    uint16_t rawZ = readTouchChannel(0xB0);
+    if (rawZ > TOUCH_THRESHOLD) {
+      delay(10);
+      rawZ = readTouchChannel(0xB0);
+      if (rawZ > TOUCH_THRESHOLD) {
+        int screenX = map(rawX, TOUCH_X_MIN, TOUCH_X_MAX, gfx->width() - 1, 0);
+        int screenY = map(rawY, TOUCH_Y_MIN, TOUCH_Y_MAX, gfx->height() - 1, 0);
+        screenX = constrain(screenX, 0, gfx->width() - 1);
+        screenY = constrain(screenY, 0, gfx->height() - 1);
+        // 触摸热区仍为原来的矩形区域（无边框但可点）
+        if (screenX >= leftX && screenX <= leftX+btnW && screenY >= btnY && screenY <= btnY+btnH) {
+          useChinese = true;
+          selected = true;
+        } else if (screenX >= rightX && screenX <= rightX+btnW && screenY >= btnY && screenY <= btnY+btnH) {
+          useChinese = false;
+          selected = true;
+        }
+      }
+    }
+    delay(20);
+  }
+  gfx->fillScreen(BLACK);
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(115200, SERIAL_8N1, 22, 21);
+
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  gfx->begin();
+  //gfx->invertDisplay(false); // 关闭颜色反转
+  delay(100);
+  gfx->fillScreen(BLACK);
+
+  // 触摸初始化
+  pinMode(TFT_CS, OUTPUT);
+  digitalWrite(TFT_CS, HIGH);
+  SPI.end();
+  delay(10);
+  SPI.begin(TFT_SCLK, SPI_MISO, TFT_MOSI, -1);
+  SPI.setFrequency(250000);
+  pinMode(TOUCH_CS, OUTPUT);
+  digitalWrite(TOUCH_CS, HIGH);
+
+  // 语言选择
+  drawLanguageSelection();
+
+  uavCount = 0;
+  selectedIndex = -1;
+  lastDataTime = 0;
+  pressedButton = 0;
+  receivingEnabled = true;
+  updateDisplay();
+
+  Serial.println("System ready. Touch Prev/Next/Scan to select.");
+}
+
+void loop() {
+  // 串口数据处理
+  while (Serial2.available()) {
+    char c = Serial2.read();
+    if (c == '\n') {
+      if (receivingEnabled && lineBuffer.length() > 0) {
+        int jsonStart = lineBuffer.indexOf('{');
+        if (jsonStart != -1) {
+          parseJSON(lineBuffer.substring(jsonStart));
+        }
+      }
+      lineBuffer = "";
+    } else if (c != '\r') {
+      lineBuffer += c;
+    }
+  }
+
+  // 信号超时检测
+  if (lastDataTime == 0 || millis() - lastDataTime > 3000) {
+    if (lastSignalState == true) {
+      if (useChinese) showStatus("无信号", RED);
+      else showStatus("No Signal", RED);
+      lastSignalState = false;
+    }
+  }
+
+  // 触摸处理
+  digitalWrite(TFT_CS, HIGH);
+  delayMicroseconds(5);
+
+  uint16_t rawX = readTouchChannel(0xD0);
+  uint16_t rawY = readTouchChannel(0x90);
+  uint16_t rawZ = readTouchChannel(0xB0);
+
+  bool isTouched = (rawZ > TOUCH_THRESHOLD);
+
+  if (isTouched && !wasTouched && (millis() - lastTouchTime > 200)) {
+    delay(10);
+    uint16_t confirmZ = readTouchChannel(0xB0);
+    if (confirmZ > TOUCH_THRESHOLD) {
+      int screenX = map(rawX, TOUCH_X_MIN, TOUCH_X_MAX, gfx->width() - 1, 0);
+      int screenY = map(rawY, TOUCH_Y_MIN, TOUCH_Y_MAX, gfx->height() - 1, 0);
+      screenX = constrain(screenX, 0, gfx->width() - 1);
+      screenY = constrain(screenY, 0, gfx->height() - 1);
+
+      Serial.printf("Touch down at (%d, %d)\n", screenX, screenY);
+
+      if (lastDataTime != 0 && pressedButton == 0) {
+        int listStartY = START_Y + LINE_HEIGHT * 10;
+        int listHeight = LINE_HEIGHT * MAX_UAV_COUNT;
+        int bottomY = listStartY + listHeight + 4;
+        int bottomHeight = LINE_HEIGHT;
+        int bottomWidth = gfx->width() - START_X * 2;
+
+        if (screenY >= bottomY && screenY < bottomY + bottomHeight) {
+          int btnWidth = bottomWidth / 3;
+          if (screenX >= START_X && screenX < START_X + btnWidth) {
+            pressedButton = 1;
+            updateDisplay();
+          } else if (screenX >= START_X + btnWidth && screenX < START_X + 2 * btnWidth) {
+            pressedButton = 2;
+            updateDisplay();
+          } else if (screenX >= START_X + 2 * btnWidth && screenX < START_X + bottomWidth) {
+            pressedButton = 3;
+            updateDisplay();
+          }
+        }
+      }
+      lastTouchTime = millis();
+    }
+  }
+
+  if (wasTouched && !isTouched) {
+    if (pressedButton != 0) {
+      int btn = pressedButton;
+      pressedButton = 0;
+      if (btn == 1) {
+        selectPrev();
+      } else if (btn == 2) {
+        toggleReceiving();
+      } else if (btn == 3) {
+        selectNext();
+      }
+    }
+  }
+
+  wasTouched = isTouched;
+
+  // 串口命令
+  if (Serial.available()) {
+    char cmd = Serial.read();
+    if (cmd == 'p' || cmd == 'P') selectPrev();
+    else if (cmd == 'n' || cmd == 'N') selectNext();
+    else if (cmd == 's' || cmd == 'S') toggleReceiving();
+  }
+
+  // 蜂鸣器关闭
+  if (buzzerUntil != 0 && millis() >= buzzerUntil) {
+    digitalWrite(BUZZER_PIN, LOW);
+    buzzerUntil = 0;
+  }
+
+  delay(20);
+}
